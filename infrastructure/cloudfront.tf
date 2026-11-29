@@ -68,13 +68,14 @@ function handler(event) {
         return request; // Cookie valid — pass through
     }
 
-    // 2. Prevent infinite redirect loops (e.g. if cookies are blocked by the browser)
-    if (request.querystring && request.querystring[REDIRECT_FLAG]) {
-        return request; // Already tried redirecting once, fallback to normal auth pass-through
-    }
-
-    // 3. Check Basic Auth header
+    // 2. Check Basic Auth header
     if (headers.authorization && headers.authorization.value === AUTH_STRING) {
+        // Prevent infinite redirect loops when cookies are blocked by the browser:
+        // only pass through if the Basic Auth header was actually verified above.
+        if (request.querystring && request.querystring[REDIRECT_FLAG]) {
+            return request;
+        }
+
         // Build redirect URI preserving other query parameters, adding the redirect flag
         var redirectUri = request.uri;
         var qs = [];
@@ -104,12 +105,13 @@ function handler(event) {
         };
     }
 
-    // 4. No cookie, no auth — prompt
+    // 3. No valid cookie and no valid Basic Auth header — prompt
     return {
         statusCode: 401,
         statusDescription: "Unauthorized",
         headers: {
-            "www-authenticate": { value: 'Basic realm="PiLambdaChart Dashboard", charset="UTF-8"' }
+            "www-authenticate": { value: 'Basic realm="PiLambdaChart Dashboard", charset="UTF-8"' },
+            "cache-control": { value: "no-store" }
         }
     };
 }
