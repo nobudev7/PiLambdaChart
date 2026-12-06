@@ -161,4 +161,4 @@ terraform apply
 | `cloudfront_distribution_id` | CloudFront Distribution ID |
 | `cloudfront_dashboard_url` | Full HTTPS URL to access the dashboard |
 
-> **Edge Client Credentials Setup**: To configure the `client_access_key_id` and `client_secret_access_key` on a Raspberry Pi device, see the [AWS IAM Credentials Setup for Edge Client](../edge/README.md#aws-iam-credentials-setup-for-edge-client) guide in `edge/README.md`.
+> **Edge Client Credentials Setup**: To configure the `client_access_key_id` and `client_secret_access_key` on a Raspberry Pi device, see the [AWS IAM Credentials Setup for Edge Client](../edge/AWS_IAM_SETUP.md) guide in `edge/AWS_IAM_SETUP.md`.
