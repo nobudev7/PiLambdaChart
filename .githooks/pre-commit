@@ -1,0 +1,11 @@
+#!/usr/bin/env bash
+# Prevent accidental direct commits to the main branch.
+# Enable locally with: git config core.hooksPath .githooks
+set -euo pipefail
+
+branch="$(git symbolic-ref --short HEAD 2>/dev/null || true)"
+if [ "$branch" = "main" ]; then
+  echo "ERROR: Direct commits to 'main' are disallowed." >&2
+  echo "Create a feature branch first (e.g., git switch -c <branch-name>)." >&2
+  exit 1
+fi
