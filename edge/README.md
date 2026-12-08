@@ -18,7 +18,12 @@ This folder contains the Python telemetry agent running on Raspberry Pi edge dev
     *   `dynamodb.py`: Decoupled AWS DynamoDB uploader formatting keys (`{DeviceID}#{MetricID}#{UTCYear}`) and executing async batch uploads.
 *   `requirements.txt`: Python dependencies for Raspberry Pi 3 / 4 / Zero (`RPi.GPIO`, `pyserial`).
 *   `requirements-lgpio.txt`: Python dependencies for Raspberry Pi 5 (`lgpio`).
-*   `pilambdachart-agent.service`: `systemd` service unit file for automated background execution on boot.
+*   `pilambdachart-agent.service`: `systemd` service unit template for automated background execution on boot.
+*   `profiles/`: Reusable, secret-free sensor configuration templates (e.g., `c4002-sht40-bh1750.yaml`).
+*   `scripts/`: Helper and setup scripts:
+    *   `setup.sh`: Idempotent Raspberry Pi setup and health-check script.
+    *   `render_config.py`: Generates `config.yaml` and `systemd` unit files from profiles.
+    *   `upload_latest.sh`: Helper to upload the latest reading from a CSV file.
 *   `sensor_check/`: Standalone Python scripts to test sensor hardware functionality and pin connections (`dht.py`, `sht40.py`, `bh1750.py`, `motion.py`, `motion-count.py`, `motion-level.py`, `c4002-aggregator.py`, `c4002-calibrator.py`).
 *   `I2C_SETUP.md`: Detailed hardware wiring, configuration, and verification guide for the I2C interface (BH1750 & SHT40 sensors).
 *   `AWS_IAM_SETUP.md`: Step-by-step guide for retrieving Terraform IAM credentials and configuring `~/.aws/credentials` and named AWS profiles on the Raspberry Pi.
@@ -53,7 +58,74 @@ The PiLambdaChart Edge Client is built on a modular, decoupled, and event-driven
 
 ## Production Deployment on Raspberry Pi
 
-Follow these steps in order to set up a Raspberry Pi edge device from scratch:
+### Quick Setup (Automated Script — Recommended)
+
+If you pre-configure **hostname**, **username**, **Wi-Fi**, and your **SSH key** in **Raspberry Pi Imager's OS Customisation** screen when flashing the SD card, the Pi boots straight onto Wi-Fi ready for SSH.
+
+#### Remote One-Command Setup via SSH
+
+From your workstation, run:
+
+```bash
+ssh -t <user>@pihost.local 'sudo apt-get update && sudo apt-get install -y git && git clone https://github.com/nobudev7/PiLambdaChart.git && cd PiLambdaChart/edge && ./scripts/setup.sh --profile profiles/c4002-sht40-bh1750.yaml --device-id 4 --region us-east-2'
+```
+
+**Optional — Pass AWS credentials directly from Terraform outputs** (skipping the key prompt):
+
+```bash
+KEY_ID="$(terraform -chdir=infrastructure output -raw client_access_key_id)"
+SECRET_KEY="$(terraform -chdir=infrastructure output -raw client_secret_access_key)"
+ssh -t <user>@pihost.local "sudo apt-get update && sudo apt-get install -y git && git clone https://github.com/nobudev7/PiLambdaChart.git && cd PiLambdaChart/edge && AWS_ACCESS_KEY_ID='$KEY_ID' AWS_SECRET_ACCESS_KEY='$SECRET_KEY' ./scripts/setup.sh --profile profiles/c4002-sht40-bh1750.yaml --device-id 4 --region us-east-2"
+unset KEY_ID SECRET_KEY
+```
+*(Note: Passing secrets inline makes them briefly visible in the process list on shared machines; for shared hosts, let `setup.sh` prompt interactively or run `ssh` without inline secrets.)*
+
+What to expect:
+- **`ssh -t` is required**: Allocates a pseudo-TTY so `setup.sh` can prompt interactively for your AWS access keys (hidden input) and the reboot confirmation (and for `sudo` password if needed).
+- **`apt-get install -y git` first**: Raspberry Pi OS Lite does not always pre-install `git`.
+- **No manual setup is needed after reboot**: `setup.sh` already enabled `pilambdachart-agent.service`, so telemetry uploads start automatically once the Pi finishes rebooting with I2C, UART, and `i2c`/`dialout` groups active.
+- **Optional post-reboot verification** (~30–60 seconds after reboot):
+  ```bash
+  ssh -t <user>@pihost.local 'cd ~/PiLambdaChart/edge && ./scripts/setup.sh --check'
+  ```
+- **Optional C4002 room calibration**: If the C4002 mmWave radar is mounted in a new location, run [`c4002-calibrator.py`](#c4002-environmental-calibration-c4002-calibratorpy) once (stop `pilambdachart-agent` briefly while calibrating, then start it again).
+
+#### Or Run Directly on the Pi (Sparse Checkout)
+
+If you are already logged into the Pi and only want to check out the `edge/` folder:
+
+1. **Clone the `edge` folder**:
+   ```bash
+   git clone --filter=blob:none --no-checkout https://github.com/nobudev7/PiLambdaChart.git
+   cd PiLambdaChart
+   git sparse-checkout init --cone
+   git sparse-checkout set edge
+   git checkout main
+   cd edge
+   ```
+
+2. **Run the setup script** with a sensor profile from [`profiles/`](profiles/) and your Device ID / AWS region:
+   ```bash
+   ./scripts/setup.sh --profile profiles/c4002-sht40-bh1750.yaml --device-id 4 --region us-east-2
+   ```
+   This single idempotent script:
+   - Installs required `apt` packages (`python3-venv`, `python3-pip`, `i2c-tools`, `git`), creates `pienv`, and selects `requirements-lgpio.txt` (Pi 5) or `requirements.txt` (Pi 3/4/Zero).
+   - Enables I2C / UART (and disables the serial login console) via `raspi-config`, and adds your user to `i2c` / `dialout` / `gpio` groups as needed by the profile.
+   - Generates `config.yaml` (preserving an existing one unless `--force-config` is passed).
+   - Prompts for AWS access keys (or reads `AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY`) and writes `~/.aws/credentials` and `~/.aws/config` with `chmod 600` (use `--aws-profile <name>` for named profiles or `--skip-aws` to configure later).
+   - Installs and enables `/etc/systemd/system/pilambdachart-agent.service` with your actual Linux username and paths (avoiding `status=217/USER`).
+
+3. **Reboot if prompted, then verify**:
+   ```bash
+   ./scripts/setup.sh --check
+   ```
+   `--check` runs read-only checks on `pienv`, `config.yaml`, I2C bus addresses (`i2cdetect`), `/dev/serial0`, AWS STS identity, `systemd` status, and a dry-run smoke test.
+
+---
+
+### Manual Step-by-Step Setup
+
+Follow these steps if you prefer to configure each component manually:
 
 1. **Clone repository** (or use `sparse-checkout` for the `edge` folder only):
    ```bash

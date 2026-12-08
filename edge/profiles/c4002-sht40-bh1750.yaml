@@ -1,0 +1,46 @@
+# Sensor profile for a Raspberry Pi edge node with:
+#   - Sensirion SHT40 (I2C 0x44): Temperature (metric 1) & Humidity (metric 2)
+#   - BH1750 (I2C 0x23): Ambient Light (metric 3)
+#   - DFRobot C4002 24GHz mmWave Radar (UART /dev/serial0): Occupancy (6), Distance (7), Motion (8), Light (9)
+#
+# Usage:
+#   ./scripts/setup.sh --profile profiles/c4002-sht40-bh1750.yaml --device-id <ID> --region <AWS_REGION>
+
+logging:
+  telemetry_summary: true
+
+sensors:
+  - type: "sht40"
+    address: 0x44
+    mode: "NOHEAT_HIGHPRECISION"
+    poll_interval: 60
+    simulation: false
+    metrics:
+      temperature:
+        metric_id: 1
+      humidity:
+        metric_id: 2
+
+  - type: "bh1750"
+    poll_interval: 60
+    simulation: false
+    metrics:
+      lux:
+        metric_id: 3
+
+  - type: "c4002"
+    port: "/dev/serial0"
+    baudrate: 115200
+    poll_interval: 60
+    sample_interval: 1.0
+    simulation: false
+    led: false
+    metrics:
+      occupancy:
+        metric_id: 6
+      distance:
+        metric_id: 7
+      motion:
+        metric_id: 8
+      light:
+        metric_id: 9
