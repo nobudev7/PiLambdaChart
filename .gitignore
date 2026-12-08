@@ -43,6 +43,7 @@ edge/config.yaml
 
 # Python environment and caches
 .venv/
+pienv/
 __pycache__/
 *.py[cod]
 *$py.class
