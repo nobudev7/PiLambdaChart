@@ -78,6 +78,11 @@ function getDeviceTodayYesterday(devId) {
   return { todayStr, yesterdayStr, timeZone: tz };
 }
 
+/* ── Auto-refresh cadence ───────────────────────────────────────── */
+const AUTO_REFRESH_RESUME_GAP_MS = 30 * 1000;     // Min gap between resume-triggered refreshes
+const AUTO_REFRESH_POLL_MS       = 5 * 60 * 1000; // Foreground refresh interval (matches 5-min Lambda)
+const AUTO_REFRESH_TICK_MS       = 60 * 1000;     // Wall-clock check interval while tab is visible
+
 /* ── Metric metadata (populated dynamically from DynamoDB metadata) ── */
 const METRIC_META = {};
 
@@ -89,6 +94,9 @@ const state = {
   fileTree:       null,   // parsed file-list.json
   deviceId:       null,   // currently selected device ID string
   selectedYearMo: null,   // currently selected "YYYY/MM"
+  lastRefreshMs:  0,      // timestamp of most recent successful load/refresh
+  isRefreshing:   false,  // prevents overlapping refresh cycles
+  activeModal:    null,   // active lightbox modal metadata while open
 };
 
 /* ── DOM refs ───────────────────────────────────────────────────── */
@@ -102,6 +110,7 @@ const els = {
   historyLabel:   $('history-label'),
   monthList:      $('month-list'),
   monthBadge:     $('month-badge'),
+  refreshBtn:     $('refresh-btn'),
   mainLoading:    $('main-loading'),
   monthView:      $('month-view'),
   contentFooter:  $('content-footer'),
@@ -109,47 +118,71 @@ const els = {
   sidebarFooterText: $('sidebar-footer-text'),
 };
 
+function appendCacheBust(url, token) {
+  if (!token && token !== 0) return url;
+  const sep = url.includes('?') ? '&' : '?';
+  return `${url}${sep}_t=${encodeURIComponent(token)}`;
+}
+
+async function fetchMetadata(cacheBust = null) {
+  try {
+    const url = cacheBust
+      ? appendCacheBust(`${DATA_BASE_URL}/metadata.json`, cacheBust)
+      : `${DATA_BASE_URL}/metadata.json`;
+    const metaResp = await fetch(url, cacheBust ? { cache: 'no-store' } : undefined);
+    if (!metaResp.ok) return false;
+    const metaData = await metaResp.json();
+    if (metaData && metaData.metrics) {
+      Object.entries(metaData.metrics).forEach(([id, m]) => {
+        METRIC_META[id] = {
+          name: m.name,
+          unit: m.unit || '',
+          icon: m.icon || '📊',
+          minYRange: m.minYRange
+        };
+      });
+    }
+    if (metaData && metaData.devices) {
+      Object.entries(metaData.devices).forEach(([id, d]) => {
+        DEVICE_META[id] = {
+          name: d.name || '',
+          location: d.location || '',
+          timezone: d.timezone || DEFAULT_TIMEZONE
+        };
+      });
+    }
+    return true;
+  } catch (ignored) {
+    return false;
+  }
+}
+
+async function fetchFileList(cacheBust = null) {
+  const url = cacheBust
+    ? appendCacheBust(`${DATA_BASE_URL}/file-list.json`, cacheBust)
+    : `${DATA_BASE_URL}/file-list.json`;
+  const resp = await fetch(url, cacheBust ? { cache: 'no-store' } : undefined);
+  if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+  return await resp.json();
+}
+
 /* ════════════════════════════════════════════════════════════════
    BOOTSTRAP
 ════════════════════════════════════════════════════════════════ */
 async function init() {
   setupSidebar();
   setupChartModal();
+  setupAutoRefresh();
   setupDemoBanner();
 
   // Fetch global metadata.json registry if present
-  try {
-    const metaResp = await fetch(`${DATA_BASE_URL}/metadata.json`);
-    if (metaResp.ok) {
-      const metaData = await metaResp.json();
-      if (metaData && metaData.metrics) {
-        Object.entries(metaData.metrics).forEach(([id, m]) => {
-          METRIC_META[id] = {
-            name: m.name,
-            unit: m.unit || '',
-            icon: m.icon || '📊',
-            minYRange: m.minYRange
-          };
-        });
-      }
-      if (metaData && metaData.devices) {
-        Object.entries(metaData.devices).forEach(([id, d]) => {
-          DEVICE_META[id] = {
-            name: d.name || '',
-            location: d.location || '',
-            timezone: d.timezone || DEFAULT_TIMEZONE
-          };
-        });
-      }
-    }
-  } catch (ignored) {}
+  await fetchMetadata();
 
   try {
-    const resp = await fetch(`${DATA_BASE_URL}/file-list.json`);
-    if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
-    state.fileTree = await resp.json();
+    state.fileTree = await fetchFileList();
     buildDeviceList();
     autoSelectFirst();
+    state.lastRefreshMs = Date.now();
   } catch (err) {
     els.deviceList.innerHTML =
       `<div class="sidebar-loading" style="color:hsl(38,90%,58%)">
@@ -469,8 +502,20 @@ function selectYearMonth(ym) {
 /* ════════════════════════════════════════════════════════════════
    RENDER MONTH VIEW
 ════════════════════════════════════════════════════════════════ */
-function renderMonthView(year, month) {
-  const { deviceId, fileTree } = state;
+function getRecentDatesSet(deviceId, year, month) {
+  const { todayStr, yesterdayStr } = getDeviceTodayYesterday(deviceId);
+  const recent = new Set([todayStr, yesterdayStr]);
+  const months = getDeviceMonths(deviceId);
+  if (months.length > 0 && months[0] === `${year}/${month}`) {
+    const dates = getDatesInMonth(deviceId, year, month);
+    if (dates.length > 0) recent.add(dates[0]);
+  }
+  return recent;
+}
+
+function renderMonthView(year, month, options = {}) {
+  const { deviceId } = state;
+  const cacheBust = options.cacheBust ?? null;
   const dates = getDatesInMonth(deviceId, year, month); // descending
 
   els.mainLoading.classList.add('hidden');
@@ -487,12 +532,14 @@ function renderMonthView(year, month) {
 
   // Calculate Today / Yesterday strings relative to device timezone
   const { todayStr, yesterdayStr, timeZone } = getDeviceTodayYesterday(deviceId);
+  const recentDates = cacheBust ? getRecentDatesSet(deviceId, year, month) : null;
 
   dates.forEach(dateStr => {
     const metricIds = getMetricsForDate(deviceId, dateStr, year, month);
     if (metricIds.length === 0) return;
 
-    const card = buildDayCard(deviceId, dateStr, metricIds, todayStr, yesterdayStr, timeZone);
+    const dateCacheBust = (recentDates && recentDates.has(dateStr)) ? cacheBust : null;
+    const card = buildDayCard(deviceId, dateStr, metricIds, todayStr, yesterdayStr, timeZone, dateCacheBust);
     els.monthView.appendChild(card);
   });
 
@@ -512,10 +559,14 @@ function renderMonthView(year, month) {
 ════════════════════════════════════════════════════════════════ */
 const jsonCache = new Map();
 
-async function fetchChartJson(url) {
-  if (jsonCache.has(url)) return jsonCache.get(url);
+async function fetchChartJson(url, options = {}) {
+  const force = Boolean(options.force);
+  const cacheBust = options.cacheBust ?? null;
+
+  if (!force && jsonCache.has(url)) return jsonCache.get(url);
   try {
-    const resp = await fetch(url);
+    const fetchUrl = cacheBust ? appendCacheBust(url, cacheBust) : url;
+    const resp = await fetch(fetchUrl, force ? { cache: 'no-store' } : undefined);
     if (!resp.ok) return null;
     const data = await resp.json();
     jsonCache.set(url, data);
@@ -548,7 +599,7 @@ async function fetchChartJson(url) {
 }
 
 /* ── Build one day card ─────────────────────────────────────────── */
-function buildDayCard(deviceId, dateStr, metricIds, todayStr, yesterdayStr, timeZone) {
+function buildDayCard(deviceId, dateStr, metricIds, todayStr, yesterdayStr, timeZone, cacheBust = null) {
   const card = document.createElement('div');
   card.className = 'day-card';
   card.dataset.date = dateStr;
@@ -609,6 +660,10 @@ function buildDayCard(deviceId, dateStr, metricIds, todayStr, yesterdayStr, time
     const tile = document.createElement('div');
     tile.className = 'chart-tile';
     tile.dataset.metId = metId;
+    tile.dataset.imgUrl = imgUrl;
+    tile.dataset.jsonUrl = jsonUrl;
+    tile.dataset.dateStr = dateStr;
+    tile._meta = meta;
 
     tile.innerHTML =
       `<div class="tile-header">
@@ -635,16 +690,17 @@ function buildDayCard(deviceId, dateStr, metricIds, todayStr, yesterdayStr, time
       const imgEl = tile.querySelector('.tile-img');
       if (imgEl.src && !imgEl.classList.contains('loading')) {
         const titleText = `${getDeviceDisplayName(deviceId)} · ${meta.name} — ${formatDate(dateStr)} <span class="day-dow-wrap">( <span class="${dowClass}">${dowText}</span> )</span>`;
-        openChartModal(imgUrl, jsonUrl, titleText, meta);
+        openChartModal(imgEl.src, jsonUrl, titleText, meta, imgUrl, dateStr);
       }
     });
 
     // Load the image using a detached Image() to avoid caching issues
     const imgEl = tile.querySelector('.tile-img');
     const placeholder = tile.querySelector('.tile-placeholder');
+    const initialImgUrl = cacheBust ? appendCacheBust(imgUrl, cacheBust) : imgUrl;
     const loader = new Image();
     loader.onload = () => {
-      imgEl.src = imgUrl;
+      imgEl.src = initialImgUrl;
       imgEl.classList.remove('loading');
       placeholder.style.display = 'none';
     };
@@ -652,10 +708,10 @@ function buildDayCard(deviceId, dateStr, metricIds, todayStr, yesterdayStr, time
       placeholder.innerHTML =
         `<span class="tile-error">Chart not available</span>`;
     };
-    loader.src = imgUrl;
+    loader.src = initialImgUrl;
 
     // Fetch JSON sidecar
-    fetchChartJson(jsonUrl).then(data => {
+    fetchChartJson(jsonUrl, cacheBust ? { force: true, cacheBust } : {}).then(data => {
       if (data) tile.chartData = data;
     });
   });
@@ -809,12 +865,16 @@ function hideTileCrosshair(tile) {
 function setupChartModal() {
   const modal = $('chart-modal');
   const closeBtn = $('chart-modal-close');
+  const wrapper = $('modal-img-wrapper');
 
   if (!modal) return;
 
   // Click on the modal backdrop (outside chart) to collapse back to normal size
-  // Note: click on the chart image wrapper is stopped via stopPropagation in openChartModal
   modal.addEventListener('click', closeChartModal);
+  if (wrapper) {
+    // Prevent tapping the chart image from closing the modal (allow crosshair interaction)
+    wrapper.addEventListener('click', e => e.stopPropagation());
+  }
   if (closeBtn) {
     closeBtn.addEventListener('click', e => {
       e.stopPropagation();
@@ -830,7 +890,7 @@ function setupChartModal() {
   });
 }
 
-function openChartModal(imgSrc, jsonUrl, titleText, meta) {
+function openChartModal(imgSrc, jsonUrl, titleText, meta, canonicalImgUrl = null, dateStr = null) {
   const modal = $('chart-modal');
   const modalImg = $('chart-modal-img');
   const modalTitle = $('chart-modal-title');
@@ -863,16 +923,30 @@ function openChartModal(imgSrc, jsonUrl, titleText, meta) {
   modal.classList.add('active');
   modal.setAttribute('aria-hidden', 'false');
 
+  const modalState = { data: null };
+  state.activeModal = {
+    imgUrl: canonicalImgUrl || imgSrc.split('?')[0],
+    jsonUrl,
+    dateStr,
+    updateData: newData => {
+      if (newData) modalState.data = newData;
+    },
+  };
+
   if (jsonUrl) {
     fetchChartJson(jsonUrl).then(data => {
       if (!data || !data.points || data.points.length === 0 || !data.plotArea) return;
+      modalState.data = data;
 
       const handleModalMove = e => {
         e.stopPropagation();
+        const activeData = modalState.data;
+        if (!activeData || !activeData.points || activeData.points.length === 0 || !activeData.plotArea) return;
+
         const imgRect = modalImg.getBoundingClientRect();
         const wrapperRect = wrapper.getBoundingClientRect();
-        const plotArea = data.plotArea;
-        const points = data.points;
+        const plotArea = activeData.plotArea;
+        const points = activeData.points;
         const N = points.length;
 
         const plotLeftPx = imgRect.left + imgRect.width * (plotArea.x / plotArea.imageWidth);
@@ -929,7 +1003,7 @@ function openChartModal(imgSrc, jsonUrl, titleText, meta) {
         dotEl.classList.add('active');
 
         const icon = (meta && meta.icon) ? meta.icon : '📊';
-        const unit = data.unit || (meta && meta.unit) || '';
+        const unit = activeData.unit || (meta && meta.unit) || '';
         ttEl.innerHTML = `<div class="tt-time">${bestPt.time}</div><div class="tt-val"><span>${icon}</span><span>${bestPt.value} ${unit}</span></div>`;
         ttEl.style.left = `${lineX}px`;
         ttEl.style.top = `${dotY}px`;
@@ -966,15 +1040,13 @@ function openChartModal(imgSrc, jsonUrl, titleText, meta) {
       // No touchend handler — crosshair stays visible at last position (sticky)
     });
   }
-
-  // Prevent tapping the chart image from closing the modal (allow crosshair interaction)
-  wrapper.addEventListener('click', e => e.stopPropagation());
 }
 
 function closeChartModal() {
   const modal = $('chart-modal');
   if (!modal || !modal.classList.contains('active')) return;
 
+  state.activeModal = null;
   modal.classList.remove('active');
   modal.setAttribute('aria-hidden', 'true');
   document.body.style.overflow = '';
@@ -1169,6 +1241,258 @@ function renderDemoBanner(text) {
   if (mainContent) {
     mainContent.insertBefore(banner, mainContent.firstChild);
   }
+}
+
+/* ════════════════════════════════════════════════════════════════
+   AUTO-REFRESH (iOS SAFARI RESUME + FOREGROUND POLLING)
+════════════════════════════════════════════════════════════════ */
+function refreshTileInPlace(tile, cacheBust) {
+  const imgUrl = tile.dataset.imgUrl;
+  const jsonUrl = tile.dataset.jsonUrl;
+  const imgEl = tile.querySelector('.tile-img');
+  const placeholder = tile.querySelector('.tile-placeholder');
+
+  if (imgUrl && imgEl) {
+    const freshImgUrl = appendCacheBust(imgUrl, cacheBust);
+    const loader = new Image();
+    loader.onload = () => {
+      imgEl.src = freshImgUrl;
+      imgEl.classList.remove('loading');
+      if (placeholder) placeholder.style.display = 'none';
+    };
+    loader.src = freshImgUrl;
+  }
+
+  if (jsonUrl) {
+    fetchChartJson(jsonUrl, { force: true, cacheBust }).then(data => {
+      if (data) tile.chartData = data;
+    });
+  }
+}
+
+function refreshActiveModalInPlace(cacheBust) {
+  const active = state.activeModal;
+  const modal = $('chart-modal');
+  const modalImg = $('chart-modal-img');
+  if (!active || !modal || !modal.classList.contains('active') || !modalImg) return;
+
+  if (active.imgUrl) {
+    const freshImgUrl = appendCacheBust(active.imgUrl, cacheBust);
+    const loader = new Image();
+    loader.onload = () => {
+      if (state.activeModal === active) {
+        modalImg.src = freshImgUrl;
+      }
+    };
+    loader.src = freshImgUrl;
+  }
+
+  if (active.jsonUrl) {
+    fetchChartJson(active.jsonUrl, { force: true, cacheBust }).then(data => {
+      if (data && state.activeModal === active) {
+        active.updateData(data);
+      }
+    });
+  }
+}
+
+function getRenderedStructureKey() {
+  const cards = Array.from(els.monthView.querySelectorAll('.day-card'));
+  if (cards.length === 0) return '';
+  return cards.map(card => {
+    const mets = Array.from(card.querySelectorAll('.chart-tile')).map(t => t.dataset.metId);
+    return `${card.dataset.date}:${mets.join(',')}`;
+  }).join('|');
+}
+
+function getExpectedStructureKey(deviceId, year, month) {
+  const dates = getDatesInMonth(deviceId, year, month);
+  if (dates.length === 0) return '';
+  return dates.map(dateStr => {
+    const mets = getMetricsForDate(deviceId, dateStr, year, month);
+    return mets.length > 0 ? `${dateStr}:${mets.join(',')}` : null;
+  }).filter(Boolean).join('|');
+}
+
+function updateDayCardTags(todayStr, yesterdayStr, timeZone) {
+  els.monthView.querySelectorAll('.day-card').forEach(card => {
+    const header = card.querySelector('.day-header');
+    if (!header) return;
+    const existingTag = header.querySelector('.day-tag');
+    const dateStr = card.dataset.date;
+    let label = null;
+    if (dateStr === todayStr) label = 'Today';
+    else if (dateStr === yesterdayStr) label = 'Yesterday';
+
+    if (label) {
+      if (existingTag) {
+        existingTag.textContent = label;
+        existingTag.title = timeZone ? `${label} (${timeZone})` : label;
+      } else {
+        const tag = document.createElement('span');
+        tag.className = 'day-tag';
+        tag.textContent = label;
+        tag.title = timeZone ? `${label} (${timeZone})` : label;
+        const divider = header.querySelector('.day-divider');
+        if (divider) header.insertBefore(tag, divider);
+        else header.appendChild(tag);
+      }
+    } else if (existingTag) {
+      existingTag.remove();
+    }
+  });
+}
+
+function syncSidebarAfterRefresh(newFileTree, cacheBust) {
+  const prevDevices = Array.from(els.deviceList.querySelectorAll('.device-btn')).map(b => b.dataset.deviceId);
+  const nextDevices = Object.keys(newFileTree).sort((a, b) => +a - +b);
+
+  if (prevDevices.join(',') !== nextDevices.join(',')) {
+    buildDeviceList();
+    if (state.deviceId) {
+      document.getElementById(`dev-btn-${state.deviceId}`)?.classList.add('active');
+    }
+  } else {
+    nextDevices.forEach(devId => {
+      const maxKey = getLatestFileKeyForDevice(devId);
+      if (maxKey) {
+        const jsonUrl = `${DATA_BASE_URL}/${maxKey.replace(/\.png$/, '.json')}`;
+        fetchChartJson(jsonUrl, { force: true, cacheBust }).then(() => {
+          updateDeviceStatusUI(devId);
+        });
+      }
+    });
+  }
+
+  if (!state.deviceId) return;
+
+  const prevMonths = Array.from(els.monthList.querySelectorAll('.month-btn')).map(b => b.dataset.yearmo);
+  const nextMonths = getDeviceMonths(state.deviceId);
+  if (prevMonths.join(',') !== nextMonths.join(',')) {
+    const wasViewingLatest = prevMonths.length > 0 && state.selectedYearMo === prevMonths[0];
+    els.monthList.innerHTML = '';
+    nextMonths.forEach(ym => {
+      const [yr, mo] = ym.split('/');
+      const btn = document.createElement('button');
+      btn.className = 'month-btn';
+      btn.id = `month-btn-${ym.replace('/', '-')}`;
+      btn.dataset.yearmo = ym;
+      btn.innerHTML =
+        `<span class="month-btn-dot"></span>
+         <span class="month-btn-label">${formatYearMonth(yr, mo)}</span>`;
+      btn.addEventListener('click', () => selectYearMonth(ym));
+      els.monthList.appendChild(btn);
+    });
+
+    if (nextMonths.length > 0 && (wasViewingLatest || !nextMonths.includes(state.selectedYearMo))) {
+      state.selectedYearMo = nextMonths[0];
+      updateUrlState();
+      const [newYr, newMo] = state.selectedYearMo.split('/');
+      els.monthBadge.textContent = formatYearMonth(newYr, newMo);
+    }
+    if (state.selectedYearMo) {
+      document.getElementById(`month-btn-${state.selectedYearMo.replace('/', '-')}`)?.classList.add('active');
+    }
+  }
+}
+
+async function refreshDashboardData({ force = false, reason = 'manual' } = {}) {
+  if (state.isRefreshing || !state.fileTree) return;
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
+  if (!force && (Date.now() - state.lastRefreshMs) < AUTO_REFRESH_RESUME_GAP_MS) return;
+
+  state.isRefreshing = true;
+  els.refreshBtn?.classList.add('spinning');
+
+  try {
+    const ts = Date.now();
+    await fetchMetadata(ts);
+    const newFileTree = await fetchFileList(ts);
+    state.fileTree = newFileTree;
+
+    syncSidebarAfterRefresh(newFileTree, ts);
+
+    if (state.deviceId && state.selectedYearMo) {
+      const [yr, mo] = state.selectedYearMo.split('/');
+      const recentDates = getRecentDatesSet(state.deviceId, yr, mo);
+      const renderedKey = getRenderedStructureKey();
+      const expectedKey = getExpectedStructureKey(state.deviceId, yr, mo);
+
+      if (renderedKey !== expectedKey) {
+        const prevScrollY = typeof window.scrollY === 'number' ? window.scrollY : 0;
+        const firstDateBefore = els.monthView.querySelector('.day-card')?.dataset.date;
+        renderMonthView(yr, mo, { cacheBust: ts });
+        const firstDateAfter = els.monthView.querySelector('.day-card')?.dataset.date;
+        if (typeof window.scrollTo === 'function') {
+          const stayAtTop = prevScrollY < 80 && firstDateAfter && firstDateAfter !== firstDateBefore;
+          window.scrollTo(0, stayAtTop ? 0 : prevScrollY);
+        }
+      } else {
+        const { todayStr, yesterdayStr, timeZone } = getDeviceTodayYesterday(state.deviceId);
+        updateDayCardTags(todayStr, yesterdayStr, timeZone);
+
+        els.monthView.querySelectorAll('.day-card').forEach(card => {
+          if (recentDates.has(card.dataset.date)) {
+            card.querySelectorAll('.chart-tile').forEach(tile => refreshTileInPlace(tile, ts));
+          }
+        });
+      }
+
+      if (state.activeModal && (!state.activeModal.dateStr || recentDates.has(state.activeModal.dateStr))) {
+        refreshActiveModalInPlace(ts);
+      }
+    }
+
+    state.lastRefreshMs = Date.now();
+  } catch (err) {
+    console.warn(`Auto-refresh (${reason}) failed:`, err);
+  } finally {
+    state.isRefreshing = false;
+    els.refreshBtn?.classList.remove('spinning');
+  }
+}
+
+function setupAutoRefresh() {
+  if (els.refreshBtn) {
+    els.refreshBtn.addEventListener('click', () => {
+      refreshDashboardData({ force: true, reason: 'manual' });
+    });
+  }
+
+  // Primary iOS Safari trigger when switching back from another app or waking from sleep
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'visible') {
+      refreshDashboardData({ reason: 'visibilitychange' });
+    }
+  });
+
+  // Handles iOS Safari BFCache restoration when navigating back to the page
+  window.addEventListener('pageshow', e => {
+    if (e.persisted) {
+      refreshDashboardData({ reason: 'pageshow' });
+    }
+  });
+
+  // Fallback for desktop / iPad Split View window refocus
+  window.addEventListener('focus', () => {
+    if (document.visibilityState === 'visible') {
+      refreshDashboardData({ reason: 'focus' });
+    }
+  });
+
+  // Refresh if device regains network connectivity while page is open
+  window.addEventListener('online', () => {
+    if (document.visibilityState === 'visible') {
+      refreshDashboardData({ reason: 'online' });
+    }
+  });
+
+  // Foreground polling using wall-clock comparison (resilient to paused iOS timers)
+  setInterval(() => {
+    if (document.visibilityState === 'visible' && (Date.now() - state.lastRefreshMs) >= AUTO_REFRESH_POLL_MS) {
+      refreshDashboardData({ reason: 'interval' });
+    }
+  }, AUTO_REFRESH_TICK_MS);
 }
 
 /* ════════════════════════════════════════════════════════════════

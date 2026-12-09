@@ -32,6 +32,10 @@ Dark-slate static dashboard visualising multi-device, multi-metric IoT telemetry
 4. **Sticky Date Headers**:
    - Date headers stick cleanly below the topbar (`position: sticky; top: var(--topbar-height)`) with glassmorphism backdrop blur (`backdrop-filter: blur(12px)`).
 
+5. **Automatic Refresh on Resume & Manual Refresh**:
+   - Automatically checks for new charts when returning to the browser tab or waking mobile Safari (`visibilitychange`, `pageshow`, `focus`, `online`, plus a 5-minute foreground check while open).
+   - Preloads updated PNGs and sidecar JSONs for recent days in-place without flashing or losing your scroll position or open modal, alongside a topbar `↻` button for immediate manual refresh.
+
 ---
 
 ## Local Development
