@@ -1,0 +1,2 @@
+# GPIO backend for Raspberry Pi 5 / Debian Bookworm (RP1 peripheral chip)
+lgpio>=0.0.0.2; sys_platform == "linux"

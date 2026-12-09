@@ -1,0 +1,2 @@
+pyserial>=3.5
+c4002-python>=0.2.0

@@ -200,7 +200,7 @@ detect_pi5() {
     return 1
 }
 
-install_system_packages() {
+install_apt_packages() {
     if [ "$SKIP_APT" -eq 1 ]; then
         log_info "Skipping apt package installation (--skip-apt)."
         return
@@ -212,14 +212,14 @@ install_system_packages() {
 
     local missing=()
     local pkg
-    for pkg in python3-venv python3-pip i2c-tools git; do
+    for pkg in "$@"; do
         if ! dpkg -s "$pkg" >/dev/null 2>&1; then
             missing+=("$pkg")
         fi
     done
 
     if [ "${#missing[@]}" -eq 0 ]; then
-        log_info "System packages already installed (python3-venv, python3-pip, i2c-tools, git)."
+        log_info "System packages already installed: $*"
     else
         log_info "Installing missing system packages: ${missing[*]}"
         run_privileged apt-get update
@@ -227,7 +227,7 @@ install_system_packages() {
     fi
 }
 
-setup_virtualenv() {
+ensure_virtualenv_base() {
     if [ ! -x "$VENV_DIR/bin/python" ]; then
         log_info "Creating virtual environment at $VENV_DIR..."
         run_as_target_user python3 -m venv "$VENV_DIR"
@@ -235,15 +235,20 @@ setup_virtualenv() {
         log_info "Virtual environment already exists at $VENV_DIR."
     fi
 
-    local req_file="$EDGE_DIR/requirements.txt"
-    if detect_pi5; then
-        req_file="$EDGE_DIR/requirements-lgpio.txt"
-        log_info "Detected Raspberry Pi 5; using requirements-lgpio.txt."
-    fi
-
-    log_info "Installing Python dependencies from $(basename "$req_file")..."
+    log_info "Installing base Python dependencies from requirements/base.txt..."
     run_as_target_user "$VENV_DIR/bin/pip" install --upgrade pip >/dev/null
-    run_as_target_user "$VENV_DIR/bin/pip" install -r "$req_file"
+    run_as_target_user "$VENV_DIR/bin/pip" install -r "$EDGE_DIR/requirements/base.txt"
+}
+
+install_profile_requirements() {
+    local pip_args=()
+    local req_rel
+    for req_rel in $REQUIREMENT_FILES; do
+        pip_args+=(-r "$EDGE_DIR/$req_rel")
+    done
+
+    log_info "Installing profile Python dependencies: $REQUIREMENT_FILES"
+    run_as_target_user "$VENV_DIR/bin/pip" install "${pip_args[@]}"
 }
 
 configure_interfaces() {
@@ -487,6 +492,8 @@ import sys
 
 types = set(sys.argv[1].split())
 required = ["yaml", "boto3"]
+if types & {"sht40", "bh1750", "dht22", "dht11"} and sys.platform.startswith("linux"):
+    required.append("gpiod")
 if "sht40" in types:
     required.extend(["board", "adafruit_sht4x"])
 if "bh1750" in types:
@@ -499,6 +506,9 @@ if "pir_motion" in types:
     required.append("gpiozero")
 if "ultrasonic" in types:
     required.append("RPi.GPIO")
+
+# Preserve order while deduplicating shared modules (e.g. board across sht40 & bh1750)
+required = list(dict.fromkeys(required))
 
 missing = []
 for mod in required:
@@ -706,12 +716,23 @@ main() {
     fi
 
     log_info "Setting up PiLambdaChart Edge Client (User=$TARGET_USER, DeviceID=$DEVICE_ID, Region=$AWS_REGION)"
-    install_system_packages
-    setup_virtualenv
+    install_apt_packages python3-venv python3-pip git
+    ensure_virtualenv_base
+
+    local inspect_args=(inspect --file "$PROFILE_PATH" --shell)
+    if detect_pi5; then
+        inspect_args+=(--pi5)
+        log_info "Detected Raspberry Pi 5; selecting lgpio backend if GPIO sensors are configured."
+    fi
 
     local profile_vars
-    profile_vars="$("$VENV_DIR/bin/python" "$RENDER_HELPER" inspect --file "$PROFILE_PATH" --shell)"
+    profile_vars="$("$VENV_DIR/bin/python" "$RENDER_HELPER" "${inspect_args[@]}")"
     eval "$profile_vars"
+
+    # Install any additional OS/Python packages needed by the selected sensor profile
+    # shellcheck disable=SC2086
+    install_apt_packages $APT_PACKAGES
+    install_profile_requirements
 
     configure_interfaces
     configure_groups

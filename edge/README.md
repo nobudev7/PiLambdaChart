@@ -16,8 +16,9 @@ This folder contains the Python telemetry agent running on Raspberry Pi edge dev
     *   `c4002_sensor.py`: Driver for DFRobot C4002 24GHz mmWave radar measuring 1-min aggregated occupancy, distance, motion, and ambient light.
 *   `src/uploaders/`: Upload target drivers:
     *   `dynamodb.py`: Decoupled AWS DynamoDB uploader formatting keys (`{DeviceID}#{MetricID}#{UTCYear}`) and executing async batch uploads.
-*   `requirements.txt`: Python dependencies for Raspberry Pi 3 / 4 / Zero (`RPi.GPIO`, `pyserial`).
-*   `requirements-lgpio.txt`: Python dependencies for Raspberry Pi 5 (`lgpio`).
+*   `requirements/`: Modular per-sensor requirement files (`base.txt`, `blinka.txt`, `sht40.txt`, `bh1750.txt`, `dht.txt`, `c4002.txt`, `pir_motion.txt`, `ultrasonic.txt`, `rpi-gpio.txt`, `lgpio.txt`).
+*   `requirements.txt`: Umbrella dependencies for all sensors on Raspberry Pi 1–4 / Zero (`RPi.GPIO`).
+*   `requirements-lgpio.txt`: Umbrella dependencies for all sensors on Raspberry Pi 5 (`lgpio`).
 *   `pilambdachart-agent.service`: `systemd` service unit template for automated background execution on boot.
 *   `profiles/`: Reusable, secret-free sensor configuration templates (e.g., `c4002-sht40-bh1750.yaml`).
 *   `scripts/`: Helper and setup scripts:
@@ -109,7 +110,7 @@ If you are already logged into the Pi and only want to check out the `edge/` fol
    ./scripts/setup.sh --profile profiles/c4002-sht40-bh1750.yaml --device-id 4 --region us-east-2
    ```
    This single idempotent script:
-   - Installs required `apt` packages (`python3-venv`, `python3-pip`, `i2c-tools`, `git`), creates `pienv`, and selects `requirements-lgpio.txt` (Pi 5) or `requirements.txt` (Pi 3/4/Zero).
+   - Installs only the `apt` and Python packages required by the chosen sensor profile into `pienv` (e.g., `i2c-tools`, `libgpiod-dev`, and `gpiod` for Blinka sensors, and `lgpio` vs `RPi.GPIO` only when GPIO sensors are configured).
    - Enables I2C / UART (and disables the serial login console) via `raspi-config`, and adds your user to `i2c` / `dialout` / `gpio` groups as needed by the profile.
    - Generates `config.yaml` (preserving an existing one unless `--force-config` is passed).
    - Prompts for AWS access keys (or reads `AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY`) and writes `~/.aws/credentials` and `~/.aws/config` with `chmod 600` (use `--aws-profile <name>` for named profiles or `--skip-aws` to configure later).
@@ -144,12 +145,14 @@ Follow these steps if you prefer to configure each component manually:
    source pienv/bin/activate
    ```
 
-3. **Install hardware dependencies** matching your Pi model:
+3. **Install hardware dependencies** matching your Pi model (or install only the modules in [`requirements/`](requirements/) needed by your sensors):
 
-   | Raspberry Pi Model | OS | Backend | Command |
+   | Raspberry Pi Model | OS | Backend | Command (all sensors) |
    | :--- | :--- | :--- | :--- |
    | **Pi 1, 2, 3, 4, Zero, Zero 2 W** | Debian Bullseye or earlier | `RPi.GPIO` | `pip install -r requirements.txt` |
    | **Pi 5** | Debian Bookworm | `lgpio` | `pip install -r requirements-lgpio.txt` |
+
+   *(Example for a minimal SHT40 + BH1750 + C4002 install without GPIO libraries: `pip install -r requirements/base.txt -r requirements/sht40.txt -r requirements/bh1750.txt -r requirements/c4002.txt`.)*
 
 4. **Enable Hardware Interfaces**:
    - **I2C (BH1750 Ambient Light & SHT40 Temp/Humidity)**: I2C is disabled by default on Raspberry Pi OS and must be enabled. See [`I2C_SETUP.md`](I2C_SETUP.md) for enabling commands, pinouts, and `i2cdetect` verification.

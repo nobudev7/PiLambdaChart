@@ -1,0 +1,2 @@
+-r blinka.txt
+adafruit-circuitpython-sht4x>=1.0.0

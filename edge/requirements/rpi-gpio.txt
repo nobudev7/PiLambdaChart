@@ -1,0 +1,2 @@
+# GPIO backend for Raspberry Pi 1-4 / Zero (Bullseye and earlier)
+RPi.GPIO>=0.7.1; sys_platform == "linux"

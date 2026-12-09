@@ -21,6 +21,17 @@ import yaml
 I2C_SENSOR_TYPES = {"sht40", "bh1750"}
 UART_SENSOR_TYPES = {"c4002"}
 GPIO_SENSOR_TYPES = {"dht22", "dht11", "pir_motion", "ultrasonic"}
+BLINKA_SENSOR_TYPES = {"sht40", "bh1750", "dht22", "dht11"}
+
+SENSOR_REQUIREMENT_FILES = {
+    "sht40": "requirements/sht40.txt",
+    "bh1750": "requirements/bh1750.txt",
+    "dht22": "requirements/dht.txt",
+    "dht11": "requirements/dht.txt",
+    "c4002": "requirements/c4002.txt",
+    "pir_motion": "requirements/pir_motion.txt",
+    "ultrasonic": "requirements/ultrasonic.txt",
+}
 
 
 def _parse_i2c_hex(value: Any, default_hex: str) -> str:
@@ -50,8 +61,8 @@ def _dedupe(items: List[str]) -> List[str]:
     return result
 
 
-def inspect_yaml(file_path: Path) -> Dict[str, Any]:
-    """Inspect a profile or config.yaml and summarize hardware & AWS metadata."""
+def inspect_yaml(file_path: Path, is_pi5: bool = False) -> Dict[str, Any]:
+    """Inspect a profile or config.yaml and summarize hardware, packages, & AWS metadata."""
     if not file_path.exists():
         raise FileNotFoundError(f"YAML file not found: {file_path}")
 
@@ -86,16 +97,39 @@ def inspect_yaml(file_path: Path) -> Dict[str, Any]:
             port = str(sensor.get("port", "/dev/serial0")).strip() or "/dev/serial0"
             serial_ports.append(port)
 
-    type_set = set(sensor_types)
+    deduped_types = _dedupe(sensor_types)
+    type_set = set(deduped_types)
+    needs_i2c = bool(type_set & I2C_SENSOR_TYPES)
+    needs_uart = bool(type_set & UART_SENSOR_TYPES)
+    needs_gpio = bool(type_set & GPIO_SENSOR_TYPES)
+    needs_blinka = bool(type_set & BLINKA_SENSOR_TYPES)
+
+    requirement_files = ["requirements/base.txt"]
+    for stype in deduped_types:
+        req_file = SENSOR_REQUIREMENT_FILES.get(stype)
+        if req_file:
+            requirement_files.append(req_file)
+    if "pir_motion" in type_set:
+        requirement_files.append("requirements/lgpio.txt" if is_pi5 else "requirements/rpi-gpio.txt")
+
+    apt_packages = ["python3-venv", "python3-pip", "git"]
+    if needs_i2c:
+        apt_packages.append("i2c-tools")
+    if needs_blinka:
+        apt_packages.append("libgpiod-dev")
+
     aws_cfg = data.get("aws") if isinstance(data.get("aws"), dict) else {}
 
     return {
-        "sensor_types": _dedupe(sensor_types),
-        "needs_i2c": bool(type_set & I2C_SENSOR_TYPES),
-        "needs_uart": bool(type_set & UART_SENSOR_TYPES),
-        "needs_gpio": bool(type_set & GPIO_SENSOR_TYPES),
+        "sensor_types": deduped_types,
+        "needs_i2c": needs_i2c,
+        "needs_uart": needs_uart,
+        "needs_gpio": needs_gpio,
+        "needs_blinka": needs_blinka,
         "i2c_addresses": _dedupe(i2c_addresses),
         "serial_ports": _dedupe(serial_ports),
+        "requirement_files": _dedupe(requirement_files),
+        "apt_packages": _dedupe(apt_packages),
         "device_id": data.get("device_id"),
         "aws_region": aws_cfg.get("region"),
         "aws_profile": aws_cfg.get("profile"),
@@ -220,8 +254,11 @@ def _format_shell(info: Dict[str, Any]) -> str:
         f"NEEDS_I2C={'true' if info['needs_i2c'] else 'false'}",
         f"NEEDS_UART={'true' if info['needs_uart'] else 'false'}",
         f"NEEDS_GPIO={'true' if info['needs_gpio'] else 'false'}",
+        f"NEEDS_BLINKA={'true' if info['needs_blinka'] else 'false'}",
         f"I2C_ADDRESSES={shlex.quote(' '.join(info['i2c_addresses']))}",
         f"SERIAL_PORTS={shlex.quote(' '.join(info['serial_ports']))}",
+        f"REQUIREMENT_FILES={shlex.quote(' '.join(info['requirement_files']))}",
+        f"APT_PACKAGES={shlex.quote(' '.join(info['apt_packages']))}",
         f"CFG_DEVICE_ID={shlex.quote('' if info['device_id'] is None else str(info['device_id']))}",
         f"CFG_AWS_REGION={shlex.quote(info['aws_region'] or '')}",
         f"CFG_AWS_PROFILE={shlex.quote(info['aws_profile'] or '')}",
@@ -238,6 +275,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_inspect = sub.add_parser("inspect", help="Inspect a profile or config.yaml file")
     p_inspect.add_argument("--file", required=True, help="Path to profile or config.yaml")
+    p_inspect.add_argument("--pi5", action="store_true", help="Select Raspberry Pi 5 (lgpio) requirement files")
     p_inspect.add_argument("--shell", action="store_true", help="Emit shell-evaluable KEY=VALUE lines")
 
     p_gen = sub.add_parser("generate", help="Generate config.yaml from a profile")
@@ -265,7 +303,7 @@ def main() -> int:
     args = parser.parse_args()
 
     if args.command == "inspect":
-        info = inspect_yaml(Path(args.file))
+        info = inspect_yaml(Path(args.file), is_pi5=args.pi5)
         if args.shell:
             print(_format_shell(info))
         else:

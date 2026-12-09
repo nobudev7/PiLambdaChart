@@ -1,0 +1,2 @@
+# Platform GPIO dependency required by newer Adafruit-Blinka releases on Linux / Raspberry Pi
+gpiod>=2.2.2,<3; sys_platform == "linux"
