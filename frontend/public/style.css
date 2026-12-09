@@ -353,7 +353,33 @@ body.sidebar-collapsed .main-wrapper { margin-left: var(--sidebar-collapsed); }
   white-space: nowrap;
 }
 
-.topbar-right { display: flex; align-items: center; }
+.topbar-right { display: flex; align-items: center; gap: 8px; }
+
+.refresh-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  height: 28px;
+  font-size: 0.95rem;
+  line-height: 1;
+  color: var(--text-secondary);
+  background: var(--bg-elevated);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-sm);
+  cursor: pointer;
+  transition: color var(--dur-fast), border-color var(--dur-fast), background var(--dur-fast);
+}
+.refresh-btn:hover {
+  color: var(--accent);
+  border-color: var(--accent-dim);
+}
+.refresh-btn:active { transform: scale(0.95); }
+.refresh-btn.spinning {
+  color: var(--accent);
+  border-color: var(--accent-dim);
+  animation: spin 0.7s linear infinite;
+}
 
 .month-badge {
   font-size: 0.82rem;
