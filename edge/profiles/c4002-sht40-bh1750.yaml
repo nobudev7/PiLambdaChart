@@ -7,7 +7,7 @@
 #   ./scripts/setup.sh --profile profiles/c4002-sht40-bh1750.yaml --device-id <ID> --region <AWS_REGION>
 
 logging:
-  telemetry_summary: true
+  telemetry_summary: false
 
 sensors:
   - type: "sht40"
