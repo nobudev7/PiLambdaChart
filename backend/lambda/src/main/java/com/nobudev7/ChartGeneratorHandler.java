@@ -2,6 +2,7 @@ package com.nobudev7;
 
 import com.amazonaws.services.lambda.runtime.Context;
 import com.amazonaws.services.lambda.runtime.RequestHandler;
+import software.amazon.awssdk.core.ResponseInputStream;
 import software.amazon.awssdk.core.sync.RequestBody;
 import software.amazon.awssdk.services.dynamodb.DynamoDbClient;
 import software.amazon.awssdk.services.dynamodb.model.AttributeValue;
@@ -11,7 +12,10 @@ import software.amazon.awssdk.services.dynamodb.model.GetItemRequest;
 import software.amazon.awssdk.services.dynamodb.model.GetItemResponse;
 import software.amazon.awssdk.services.s3.S3Client;
 import software.amazon.awssdk.services.s3.model.GetObjectRequest;
+import software.amazon.awssdk.services.s3.model.GetObjectResponse;
+import software.amazon.awssdk.services.s3.model.NoSuchKeyException;
 import software.amazon.awssdk.services.s3.model.PutObjectRequest;
+import software.amazon.awssdk.services.s3.model.S3Exception;
 import com.google.gson.Gson;
 import com.google.gson.GsonBuilder;
 import com.google.gson.reflect.TypeToken;
@@ -32,6 +36,7 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.TreeMap;
+import java.util.concurrent.ThreadLocalRandom;
 import java.util.stream.Collectors;
 
 public class ChartGeneratorHandler implements RequestHandler<Map<String, Object>, String> {
@@ -58,6 +63,15 @@ public class ChartGeneratorHandler implements RequestHandler<Map<String, Object>
             
     private static final String FILE_LIST_JSON_KEY = "output/file-list.json";
     private static final ZoneId DEFAULT_ZONE_ID = ZoneId.of("America/New_York");
+    private static final int MAX_FILE_LIST_RETRIES = 8;
+    private static final Type FILE_TREE_TYPE =
+            new TypeToken<TreeMap<String, TreeMap<String, TreeMap<String, TreeMap<String, List<String>>>>>>() {}.getType();
+
+    record GeneratedChartRef(int deviceId, int metricId, String fileKey, LocalDate date) {}
+
+    record FileListSnapshot(
+            TreeMap<String, TreeMap<String, TreeMap<String, TreeMap<String, List<String>>>>> fileTree,
+            String eTag) {}
 
     public ChartGeneratorHandler() {
         this.dynamoDbClient = DynamoDbClient.create();
@@ -138,8 +152,8 @@ public class ChartGeneratorHandler implements RequestHandler<Map<String, Object>
             Map<String, String> deviceMetadata = fetchMetadata("DEVICE", deviceId);
             String deviceName = deviceMetadata.getOrDefault("Name", "Device " + deviceId);
 
-            // 3. Download existing file-list.json from S3 ONCE before batch processing
-            TreeMap<String, TreeMap<String, TreeMap<String, TreeMap<String, List<String>>>>> fileTree = loadFileListJson(context);
+            // 3. Collect newly uploaded charts and merge into file-list.json atomically at the end
+            List<GeneratedChartRef> generatedCharts = new ArrayList<>();
 
             int generatedCount = 0;
             int skippedCount = 0;
@@ -179,19 +193,18 @@ public class ChartGeneratorHandler implements RequestHandler<Map<String, Object>
                     // Upload JSON sidecar to S3
                     uploadToS3(result.getJsonMetadata().getBytes(StandardCharsets.UTF_8),
                             deviceId, metricId, targetDate, dateStr, "application/json", ".json", context);
-                    // Update in-memory fileTree with relative key (without output/ prefix),
-                    // matching the format used by ChartGeneratorCLI
+                    // Record relative key (without output/ prefix), matching ChartGeneratorCLI
                     String year = String.valueOf(targetDate.getYear());
                     String month = targetDate.format(DateTimeFormatter.ofPattern("MM"));
                     String fileKey = String.format("%d/%d/%s/%s/%d-%s.png", deviceId, metricId, year, month, metricId, dateStr);
-                    updateFileListInMemory(fileTree, deviceId, metricId, fileKey, targetDate);
+                    generatedCharts.add(new GeneratedChartRef(deviceId, metricId, fileKey, targetDate));
                     generatedCount++;
                 }
             }
 
-            // 5. Upload updated file-list.json and metadata.json back to S3 ONCE after all metric charts are processed
-            if (generatedCount > 0) {
-                saveFileListJson(fileTree, context);
+            // 5. Merge into file-list.json using conditional S3 writes and export metadata.json
+            if (!generatedCharts.isEmpty()) {
+                mergeAndSaveFileListJson(generatedCharts, context);
                 exportMetadataJson(context);
             }
 
@@ -263,6 +276,7 @@ public class ChartGeneratorHandler implements RequestHandler<Map<String, Object>
                 if (item.containsKey("Unit")) result.put("Unit", item.get("Unit").s());
                 if (item.containsKey("ChartType")) result.put("ChartType", item.get("ChartType").s());
                 if (item.containsKey("Location")) result.put("Location", item.get("Location").s());
+                if (item.containsKey("Timezone")) result.put("Timezone", item.get("Timezone").s());
                 if (item.containsKey("Icon")) result.put("Icon", item.get("Icon").s());
                 if (item.containsKey("MinYRange") && item.get("MinYRange").n() != null) {
                     result.put("MinYRange", item.get("MinYRange").n());
@@ -355,29 +369,50 @@ public class ChartGeneratorHandler implements RequestHandler<Map<String, Object>
         return s3Key;
     }
 
+    private void log(Context context, String message) {
+        if (context != null && context.getLogger() != null) {
+            context.getLogger().log(message);
+        }
+    }
+
+    void sleepBeforeRetry(int attempt) throws InterruptedException {
+        Thread.sleep(100L * attempt + ThreadLocalRandom.current().nextLong(50, 200));
+    }
+
     /**
-     * Download existing file-list.json from S3 once before batch processing.
+     * Download existing file-list.json and its ETag from S3.
      */
-    private TreeMap<String, TreeMap<String, TreeMap<String, TreeMap<String, List<String>>>>> loadFileListJson(Context context) {
+    FileListSnapshot loadFileListJson(Context context) {
         try {
             GetObjectRequest getObjectRequest = GetObjectRequest.builder()
                     .bucket(BUCKET_NAME)
                     .key(FILE_LIST_JSON_KEY)
                     .build();
-            InputStreamReader reader = new InputStreamReader(s3Client.getObject(getObjectRequest));
-            Type type = new TypeToken<TreeMap<String, TreeMap<String, TreeMap<String, TreeMap<String, List<String>>>>>>(){}.getType();
-            TreeMap<String, TreeMap<String, TreeMap<String, TreeMap<String, List<String>>>>> fileTree = gson.fromJson(reader, type);
-            return fileTree != null ? fileTree : new TreeMap<>();
+            try (ResponseInputStream<GetObjectResponse> stream = s3Client.getObject(getObjectRequest);
+                 InputStreamReader reader = new InputStreamReader(stream, StandardCharsets.UTF_8)) {
+                TreeMap<String, TreeMap<String, TreeMap<String, TreeMap<String, List<String>>>>> fileTree =
+                        gson.fromJson(reader, FILE_TREE_TYPE);
+                String eTag = stream.response() != null ? stream.response().eTag() : null;
+                return new FileListSnapshot(fileTree != null ? fileTree : new TreeMap<>(), eTag);
+            }
+        } catch (NoSuchKeyException e) {
+            log(context, "file-list.json does not exist yet on S3; creating a new registry.");
+            return new FileListSnapshot(new TreeMap<>(), null);
+        } catch (S3Exception e) {
+            if (e.statusCode() == 404) {
+                log(context, "file-list.json not found on S3 (HTTP 404); creating a new registry.");
+                return new FileListSnapshot(new TreeMap<>(), null);
+            }
+            throw e;
         } catch (Exception e) {
-            context.getLogger().log("Could not find or read existing file-list.json, creating a new registry. Msg: " + e.getMessage());
-            return new TreeMap<>();
+            throw new IllegalStateException("Failed to load file-list.json from S3: " + e.getMessage(), e);
         }
     }
 
     /**
-     * Merge generated key into in-memory fileTree.
+     * Merge generated key into in-memory fileTree. Returns true if the key was newly added.
      */
-    private void updateFileListInMemory(
+    private boolean updateFileListInMemory(
             TreeMap<String, TreeMap<String, TreeMap<String, TreeMap<String, List<String>>>>> fileTree,
             int deviceId, int metricId, String newImageKey, LocalDate date) {
         String devKey = String.valueOf(deviceId);
@@ -393,29 +428,66 @@ public class ChartGeneratorHandler implements RequestHandler<Map<String, Object>
         if (!images.contains(newImageKey)) {
             images.add(newImageKey);
             Collections.sort(images);
+            return true;
         }
+        return false;
     }
 
     /**
-     * Upload updated file-list.json back to S3 once after batch processing completes.
+     * Atomically merge newly generated chart references into S3 file-list.json using
+     * conditional writes (If-Match / If-None-Match) with reload-and-retry on conflict.
      */
-    private void saveFileListJson(
-            TreeMap<String, TreeMap<String, TreeMap<String, TreeMap<String, List<String>>>>> fileTree,
-            Context context) {
-        try {
-            String json = gson.toJson(fileTree);
-            PutObjectRequest putObjectRequest = PutObjectRequest.builder()
+    void mergeAndSaveFileListJson(List<GeneratedChartRef> generatedCharts, Context context) {
+        for (int attempt = 1; attempt <= MAX_FILE_LIST_RETRIES; attempt++) {
+            FileListSnapshot snapshot = loadFileListJson(context);
+            boolean changed = false;
+            for (GeneratedChartRef ref : generatedCharts) {
+                if (updateFileListInMemory(snapshot.fileTree(), ref.deviceId(), ref.metricId(), ref.fileKey(), ref.date())) {
+                    changed = true;
+                }
+            }
+
+            if (!changed) {
+                log(context, "file-list.json already contains all generated keys; skipping S3 write.");
+                return;
+            }
+
+            String json = gson.toJson(snapshot.fileTree());
+            PutObjectRequest.Builder putBuilder = PutObjectRequest.builder()
                     .bucket(BUCKET_NAME)
                     .key(FILE_LIST_JSON_KEY)
                     .contentType("application/json")
-                    .cacheControl("public, max-age=60")
-                    .build();
+                    .cacheControl("public, max-age=60");
 
-            s3Client.putObject(putObjectRequest, RequestBody.fromString(json, StandardCharsets.UTF_8));
-            context.getLogger().log("Successfully updated file-list.json on S3");
-        } catch (Exception e) {
-            context.getLogger().log("Error saving file-list.json to S3: " + e.getMessage());
+            if (snapshot.eTag() != null && !snapshot.eTag().isEmpty()) {
+                putBuilder.ifMatch(snapshot.eTag());
+            } else {
+                putBuilder.ifNoneMatch("*");
+            }
+
+            try {
+                s3Client.putObject(putBuilder.build(), RequestBody.fromString(json, StandardCharsets.UTF_8));
+                log(context, "Successfully updated file-list.json on S3 (attempt " + attempt + ")");
+                return;
+            } catch (S3Exception e) {
+                if (e.statusCode() == 412 || e.statusCode() == 409) {
+                    log(context, "Concurrent update conflict on file-list.json (HTTP " + e.statusCode()
+                            + ", attempt " + attempt + "/" + MAX_FILE_LIST_RETRIES + "); reloading and retrying...");
+                    if (attempt < MAX_FILE_LIST_RETRIES) {
+                        try {
+                            sleepBeforeRetry(attempt);
+                        } catch (InterruptedException ie) {
+                            Thread.currentThread().interrupt();
+                            throw new IllegalStateException("Interrupted while retrying file-list.json update.", ie);
+                        }
+                    }
+                    continue;
+                }
+                throw e;
+            }
         }
+        throw new IllegalStateException(
+                "Failed to update file-list.json after " + MAX_FILE_LIST_RETRIES + " attempts due to concurrent modifications.");
     }
 
     /**
