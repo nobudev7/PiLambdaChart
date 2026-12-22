@@ -5,6 +5,8 @@ PiLambdaChart is an end-to-end serverless IoT telemetry platform that ingests en
 *PiLambdaChart Web Dashboard — Interactive multi-device, multi-metric telemetry charts with synchronized crosshairs and dark-slate aesthetics.*<br/>
 ![PiLambdaChart Telemetry Dashboard](documents/images/telemetry_dashboard.png)
 
+*Enclosed Raspberry Pi Zero W edge device equipped with sensors for temperature, humidity, ambient light, and motion.*<br/>
+![Raspberry Pi & Physical Sensors Setup](documents/images/raspi_with_c4002-sht40-bh1750.png)
 
 ### Key Features
 - **Static File Web Hosting (No Web Server Required)**: Served directly via Amazon S3 and Amazon CloudFront CDN without running or managing web servers.
